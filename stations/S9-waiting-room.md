@@ -4,6 +4,8 @@
 **Prerequisite:** S8
 
 ## ACTION (Builder)
+Step-by-step terminal guide for every box, with the ssh line: [waiting-room/RUNBOOK.md](../waiting-room/RUNBOOK.md)
+
 On the Jetson, from the repository's `waiting-room` folder:
 ```bash
 sudo bash deploy-jetson.sh            # check only: shows what is running and what would change
