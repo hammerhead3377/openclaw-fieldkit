@@ -69,6 +69,10 @@ say()   { printf '%s\n' "$*"; }
 head1() { printf '\n== %s ==\n' "$*"; }
 stop()  { printf '\nSTOPPED: %s\n' "$*" >&2; exit 1; }
 unit_of_pid() { grep -oE '[^/]+\.(service|scope)' "/proc/$1/cgroup" 2>/dev/null | tail -1 || true; }
+RUN_UID="$(id -u "$RUN_USER")"
+user_systemctl() {  # systemctl for RUN_USER's own (user-level) services
+  sudo -u "$RUN_USER" XDG_RUNTIME_DIR="/run/user/${RUN_UID}" systemctl --user "$@"
+}
 
 # ---------------------------------------------------------------- READ
 head1 "What is running now"
@@ -92,11 +96,20 @@ else
 fi
 
 old_active=0
+old_scope=""
 if systemctl is-active --quiet "$OLD_SERVICE" 2>/dev/null; then
-  old_active=1
-  say "Old service ${OLD_SERVICE}: active"
+  old_active=1; old_scope="system"
+elif user_systemctl is-active --quiet "$OLD_SERVICE" 2>/dev/null; then
+  old_active=1; old_scope="user"
+fi
+if [[ $old_active -eq 1 ]]; then
+  say "Old service ${OLD_SERVICE}: active (${old_scope} service)"
 else
   say "Old service ${OLD_SERVICE}: not active"
+fi
+if [[ "$holder" == "${OLD_SERVICE}.service" && $old_active -eq 0 ]]; then
+  say "  cgroup: $(cat "/proc/${listener_pid}/cgroup" 2>/dev/null)"
+  stop "port ${PORT} belongs to ${OLD_SERVICE}, but it could not be found as a system or user service, so it cannot be stopped safely. Nothing changed."
 fi
 
 lxc_running=0
@@ -169,7 +182,13 @@ if sudo -u "$RUN_USER" test -r "$memdir"; then
 else
   say "  memory folder: $memdir NOT readable by $RUN_USER — /memory will answer 404"
 fi
-[[ $old_active -eq 1 ]] && say "  stop and disable: ${OLD_SERVICE}.service (kept; start again with: sudo systemctl enable --now ${OLD_SERVICE})"
+if [[ $old_active -eq 1 ]]; then
+  if [[ "$old_scope" == "user" ]]; then
+    say "  stop and disable: ${OLD_SERVICE}.service, ${RUN_USER}'s own service (kept; start again with: systemctl --user enable --now ${OLD_SERVICE})"
+  else
+    say "  stop and disable: ${OLD_SERVICE}.service (kept; start again with: sudo systemctl enable --now ${OLD_SERVICE})"
+  fi
+fi
 [[ $lxc_running -eq 1 ]] && say "  stop: LXC container ${LXC_NAME} (kept; start again with: sudo lxc start ${LXC_NAME})"
 say "  service: $UNIT (runs as $RUN_USER, listens on ${TS_IP}:${PORT})"
 say "  tailscale: serve https://${TS_NAME:-<name>.ts.net}:${APP_HTTPS_PORT} -> http://${TS_IP}:${PORT}"
@@ -237,7 +256,9 @@ if [[ -z "$UV" ]]; then
   sudo -u "$RUN_USER" bash -lc 'curl -LsSf https://astral.sh/uv/install.sh | sh'
   UV="$RUN_HOME/.local/bin/uv"
 fi
-sudo -u "$RUN_USER" bash -c "cd '$APP_DIR' && '$UV' sync --no-dev"
+if ! sudo -u "$RUN_USER" bash -c "cd '$APP_DIR' && '$UV' sync --no-dev"; then
+  stop "installing the Python packages failed (shown above). The old Waiting Room was not touched."
+fi
 say "Python packages installed"
 
 cat > "$UNIT" <<EOF
@@ -261,13 +282,31 @@ WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 
+old_ctl() { if [[ "$old_scope" == "user" ]]; then user_systemctl "$@"; else systemctl "$@"; fi; }
 if [[ $old_active -eq 1 ]]; then
-  systemctl disable --now "$OLD_SERVICE" >/dev/null 2>&1 || systemctl stop "$OLD_SERVICE"
-  say "Stopped and disabled ${OLD_SERVICE}"
+  old_ctl disable --now "$OLD_SERVICE" >/dev/null 2>&1 || old_ctl stop "$OLD_SERVICE"
+  say "Stopped and disabled ${OLD_SERVICE} (${old_scope} service)"
 fi
 if [[ $lxc_running -eq 1 ]]; then
   lxc stop "$LXC_NAME"
   say "Stopped LXC container ${LXC_NAME}"
+fi
+
+restore_old() {
+  systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
+  if [[ $old_active -eq 1 ]]; then
+    old_ctl enable --now "$OLD_SERVICE" >/dev/null 2>&1 || true
+    say "ROLLED BACK: the old ${OLD_SERVICE} service is running again."
+  fi
+}
+
+for _ in $(seq 1 10); do
+  [[ -z "$(ss -ltnH "sport = :${PORT}" 2>/dev/null)" ]] && break
+  sleep 1
+done
+if [[ -n "$(ss -ltnH "sport = :${PORT}" 2>/dev/null)" ]]; then
+  restore_old
+  stop "port ${PORT} was still in use after stopping the old service. Nothing new was started."
 fi
 
 systemctl enable "$SERVICE" >/dev/null
@@ -275,17 +314,18 @@ systemctl restart "$SERVICE"
 say "New service started"
 
 healthy=0
-for _ in $(seq 1 30); do
-  if curl -fsS "http://${TS_IP}:${PORT}/health" >/dev/null 2>&1; then healthy=1; break; fi
+for _ in $(seq 1 45); do
+  now="$(ss -ltnpH "sport = :${PORT}" 2>/dev/null || true)"
+  pid="$(grep -oE 'pid=[0-9]+' <<<"$now" | head -1 | cut -d= -f2 || true)"
+  if [[ -n "$pid" && "$(unit_of_pid "$pid")" == "${SERVICE}.service" ]] \
+     && curl -fsS "http://${TS_IP}:${PORT}/health" >/dev/null 2>&1; then
+    healthy=1; break
+  fi
   sleep 1
 done
 if [[ $healthy -eq 0 ]]; then
   journalctl -u "$SERVICE" -n 30 --no-pager || true
-  systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
-  if [[ $old_active -eq 1 ]]; then
-    systemctl enable --now "$OLD_SERVICE" >/dev/null 2>&1 || true
-    say "ROLLED BACK: the old ${OLD_SERVICE} service is running again."
-  fi
+  restore_old
   stop "the new service did not answer. Log shown above. Backup at ${APP_DIR}.bak-${STAMP}"
 fi
 curl -fsS "http://${TS_IP}:${PORT}/health"; echo
@@ -311,4 +351,8 @@ say "Shared password: sudo grep '^SPRING_TOKEN=' ${APP_DIR}/.env | cut -d= -f2-"
 say "Agents keep using: http://${TS_IP}:${PORT}"
 say ""
 say "Undo: sudo systemctl disable --now ${SERVICE}; sudo tailscale serve --https=${APP_HTTPS_PORT} off;"
-say "      sudo systemctl enable --now ${OLD_SERVICE}"
+if [[ "$old_scope" == "user" ]]; then
+  say "      systemctl --user enable --now ${OLD_SERVICE}"
+else
+  say "      sudo systemctl enable --now ${OLD_SERVICE}"
+fi
