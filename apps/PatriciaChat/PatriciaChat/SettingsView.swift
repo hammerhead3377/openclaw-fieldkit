@@ -13,7 +13,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("https://nvidiaaiui-desktop.….ts.net", text: $address)
+                    TextField("https://nvidiaaiui-desktop.….ts.net:8444", text: $address)
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)

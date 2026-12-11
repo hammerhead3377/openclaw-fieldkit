@@ -13,7 +13,7 @@ enum ServerStatus: Equatable {
 @MainActor
 @Observable
 final class ChatStore {
-    static let defaultServer = "https://nvidiaaiui-desktop.tail0a0051.ts.net"
+    static let defaultServer = "https://nvidiaaiui-desktop.tail0a0051.ts.net:8444"
     private static let passwordAccount = "spring-token"
     private static let maxStoredTurns = 200
     private static let turnsSentAsContext = 20

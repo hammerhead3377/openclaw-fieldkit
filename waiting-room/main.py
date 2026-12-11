@@ -13,6 +13,9 @@ Refinements (2026-12):
     or still a placeholder value.
   - Constant-time password comparison.
   - /chat accepts optional prior conversation turns ("messages").
+  - Keeps the August 2026 Jetson edits: /memory is tiered (none, card,
+    orient, full) from Patricia's memory share, with depth set by the
+    caller's model.
 """
 
 import hmac
@@ -35,7 +38,7 @@ JWT_SECRET   = os.getenv("JWT_SECRET", "")
 JWT_TTL_MIN  = int(os.getenv("JWT_TTL_MINUTES", "15"))
 HOST         = os.getenv("WAITING_ROOM_HOST", "127.0.0.1")
 PORT         = int(os.getenv("WAITING_ROOM_PORT", "8443"))
-MEMORY_PATH  = pathlib.Path(__file__).parent / "MEMORY.md"
+MEMORY_DIR   = pathlib.Path(os.getenv("MEMORY_DIR", "/mnt/patricia-memory/memory"))
 
 # Prior turns accepted per /chat call, and the size cap on all text in one call.
 MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "20"))
@@ -50,7 +53,40 @@ MIN_SECRET_LEN = 32
 VALID_MODELS = {
     "claude-sonnet-4-6", "claude-haiku-4-5",
     "llama3-local", "groq-llama3", "*",
+    "bonsai-27b-q1", "deepseek-r1:8b",
 }
+
+# Bootstrap tiers, smallest first. Depth is DERIVED from the caller's model
+# (carried in the JWT) rather than asked for — a model that cannot hold the
+# full file must never be handed it by default.
+# File names come from .env so they stay off the public repository.
+def _tier_file(env_name: str, default: str) -> pathlib.Path | None:
+    name = os.getenv(env_name, default).strip()
+    return MEMORY_DIR / name if name else None
+
+MEMORY_TIERS = {
+    "none":   None,                                                  #      0 tok
+    "card":   _tier_file("MEMORY_CARD_FILE", "MEMORY-CARD.md"),      #   ~560 tok
+    "orient": _tier_file("MEMORY_ORIENT_FILE", ""),                  #  ~3.0k tok
+    "full":   _tier_file("MEMORY_FULL_FILE", "MEMORY.md"),           # ~16.1k tok
+}
+
+# model -> default depth.
+# "*" stays "full" on purpose: memory-fetch.sh authenticates as "*" and its
+# --save flag writes the response back over MEMORY.md. Shrinking the wildcard
+# would let --save overwrite canonical memory with a summary of itself.
+MODEL_DEPTH = {
+    "bonsai-27b-q1":     "card",
+    "deepseek-r1:8b":    "card",
+    "llama3-local":      "card",
+    "groq-llama3":       "orient",
+    "claude-haiku-4-5":  "full",
+    "claude-sonnet-4-6": "full",
+    "*":                 "full",
+}
+# Unknown / hand-picked models get the smallest useful bootstrap. Force-feeding
+# a manually selected model the whole Patricia stack is what this prevents.
+DEFAULT_DEPTH = "card"
 
 
 def config_problems(token: str, secret: str) -> list[str]:
@@ -171,11 +207,39 @@ async def chat(request: Request, identity: dict = Depends(_require_jwt)):
 
 
 @app.get("/memory")
-async def memory(identity: dict = Depends(_require_jwt)):
-    """Returns MEMORY.md — DRAM bootstrap layer for authorized agents."""
-    if not MEMORY_PATH.exists():
-        raise HTTPException(404, "MEMORY.md not found")
-    return PlainTextResponse(MEMORY_PATH.read_text(), media_type="text/markdown")
+async def memory(depth: str | None = None, identity: dict = Depends(_require_jwt)):
+    """Bootstrap layer, sized to the caller.
+
+    Depth comes from the JWT model unless explicitly overridden with ?depth=.
+    Tiers: none | card | orient | full
+    Response carries X-Memory-Depth / X-Memory-Tokens so the caller can see
+    what it was charged before it spends the rest of its window.
+    """
+    model  = identity.get("model", "")
+    chosen = depth or MODEL_DEPTH.get(model, DEFAULT_DEPTH)
+
+    if chosen not in MEMORY_TIERS:
+        raise HTTPException(400, f"unknown depth '{chosen}' — use one of: "
+                                 f"{', '.join(MEMORY_TIERS)}")
+
+    if chosen == "none":                  # depth=none — deliberately empty
+        return PlainTextResponse("", media_type="text/markdown", headers={
+            "X-Memory-Depth": "none", "X-Memory-Tokens": "0",
+            "X-Memory-Model": model or "unknown",
+        })
+
+    path = MEMORY_TIERS[chosen]
+    if path is None:
+        raise HTTPException(404, f"'{chosen}' tier file not configured in .env")
+    if not path.exists():
+        raise HTTPException(404, f"{path.name} not found")
+
+    text = path.read_text()
+    return PlainTextResponse(text, media_type="text/markdown", headers={
+        "X-Memory-Depth":  chosen,
+        "X-Memory-Model":  model or "unknown",
+        "X-Memory-Tokens": str(len(text) // 4),
+    })
 
 
 @app.get("/health")

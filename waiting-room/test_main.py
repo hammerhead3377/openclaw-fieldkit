@@ -11,7 +11,10 @@ TOKEN  = "t" * 40
 SECRET = "s" * 40
 
 
-def load_main(monkeypatch, token=TOKEN, secret=SECRET):
+def load_main(monkeypatch, token=TOKEN, secret=SECRET, memory_dir=None):
+    if memory_dir is not None:
+        monkeypatch.setenv("MEMORY_DIR", str(memory_dir))
+        monkeypatch.setenv("MEMORY_ORIENT_FILE", "ORIENT.md")
     monkeypatch.setenv("SPRING_TOKEN", token)
     monkeypatch.setenv("JWT_SECRET", secret)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -148,3 +151,51 @@ def test_router_free_by_default(main):
 
 def test_health_public(client):
     assert client.get("/health").json()["status"] == "online"
+
+
+# --- tiered memory (August 2026 Jetson edits) -----------------------------
+
+@pytest.fixture
+def mem_client(monkeypatch, tmp_path):
+    (tmp_path / "MEMORY-CARD.md").write_text("card")
+    (tmp_path / "ORIENT.md").write_text("orient")
+    (tmp_path / "MEMORY.md").write_text("full memory text")
+    return TestClient(load_main(monkeypatch, memory_dir=tmp_path).app)
+
+
+def mem(client, model, depth=None):
+    tok = auth(client, model=model).json()["jwt"]
+    url = "/memory" + (f"?depth={depth}" if depth else "")
+    return client.get(url, headers={"Authorization": f"Bearer {tok}"})
+
+
+@pytest.mark.parametrize("model,depth,body", [
+    ("*", "full", "full memory text"),            # memory-fetch.sh --save relies on this
+    ("claude-sonnet-4-6", "full", "full memory text"),
+    ("bonsai-27b-q1", "card", "card"),
+    ("deepseek-r1:8b", "card", "card"),
+    ("groq-llama3", "orient", "orient"),
+])
+def test_memory_depth_by_model(mem_client, model, depth, body):
+    r = mem(mem_client, model)
+    assert r.status_code == 200
+    assert r.text == body
+    assert r.headers["X-Memory-Depth"] == depth
+
+
+def test_memory_override_and_none(mem_client):
+    assert mem(mem_client, "*", depth="card").text == "card"
+    r = mem(mem_client, "*", depth="none")
+    assert r.text == "" and r.headers["X-Memory-Tokens"] == "0"
+    assert mem(mem_client, "*", depth="huge").status_code == 400
+
+
+def test_memory_needs_pass(mem_client):
+    assert mem_client.get("/memory").status_code == 401
+
+
+def test_orient_unconfigured_is_404(monkeypatch, tmp_path):
+    monkeypatch.delenv("MEMORY_ORIENT_FILE", raising=False)
+    monkeypatch.setenv("MEMORY_DIR", str(tmp_path))
+    client = TestClient(load_main(monkeypatch).app)
+    assert mem(client, "groq-llama3").status_code == 404

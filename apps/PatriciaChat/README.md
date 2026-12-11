@@ -4,8 +4,8 @@ A small SwiftUI app that talks to Patricia through the Lighthouse Waiting Room
 on the Jetson. One project builds both the Mac app and the iPhone app.
 
 - **Server:** the Waiting Room's Tailscale HTTPS address, for example
-  `https://nvidiaaiui-desktop.tail0a0051.ts.net`. Only reachable from devices
-  signed in to your tailnet.
+  `https://nvidiaaiui-desktop.tail0a0051.ts.net:8444`. Only reachable from
+  devices signed in to your tailnet.
 - **Password:** the Waiting Room's `SPRING_TOKEN`. The app sends it only to
   `/auth`, then chats with the 15-minute pass it gets back, renewing it on its
   own. The password is stored in the device Keychain (iPhone: this device only,

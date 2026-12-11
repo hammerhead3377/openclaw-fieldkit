@@ -29,6 +29,7 @@ personal access token from github.com → Settings → Developer settings, or si
 in once with the GitHub command-line tool (`gh auth login`) if it is installed.
 
 Then open the pull request on github.com and merge it when you are happy.
+Merging is not needed to deploy: the Jetson uses the branch directly.
 
 ---
 
@@ -44,29 +45,31 @@ The prompt changes to `nvidia-aiui@...$`. Everything in Step 3 runs there.
 
 ---
 
-## Step 3 — Jetson: fetch the code and check
+## Step 3 — Jetson: update the new copy, check, then switch over
+
+The live Waiting Room keeps running from `~/openclaw-fieldkit` until the
+switch. The new version lives in its own folder, `~/fieldkit-new`.
 
 ```bash
-cd ~
-[ -d openclaw-fieldkit ] || git clone https://github.com/hammerhead3377/openclaw-fieldkit.git
-cd openclaw-fieldkit
-git fetch origin
-git checkout waiting-room-refinements        # after merging, use: git checkout main && git pull
+cd ~/fieldkit-new
+git pull
 cd waiting-room
 sudo bash deploy-jetson.sh                   # CHECK ONLY — changes nothing
 ```
 
-Read what it prints. If it ends with **STOPPED**, copy the whole output to
-Claude before going further. The first run will likely stop, because the old
-Waiting Room is still holding port 8443.
-
-When the check is clean:
+It should end with **STOPPED: the old Waiting Room is still running.** That is
+expected. Read the "What --apply would change" list, then switch over:
 
 ```bash
-sudo bash deploy-jetson.sh --apply
+sudo bash deploy-jetson.sh --apply --replace-old
 ```
 
-At the end it prints the server address for the app.
+This stops the old service and container (both kept, not deleted), starts the
+new one on the Jetson's Tailscale address only, and checks it. If the new one
+fails to answer, it puts the old one back by itself.
+
+Agents keep the same address: `http://100.107.74.23:8443`. The app's address is
+printed at the end (port 8444).
 
 Shared password for the app (shows it on your screen only):
 
@@ -106,14 +109,14 @@ iPhone steps are in `apps/PatriciaChat/README.md`.
 ```bash
 systemctl status waiting-room --no-pager     # running?
 journalctl -u waiting-room -n 50 --no-pager  # last 50 log lines
-curl -s http://127.0.0.1:8443/health         # answers locally?
+curl -s http://100.107.74.23:8443/health     # answers on Tailscale?
 tailscale serve status                       # published over Tailscale?
 ```
 
 ## Undo
 
 ```bash
-sudo systemctl stop waiting-room
-sudo tailscale serve --https=443 off
-# the backup folder name is printed by --apply: /opt/waiting-room.bak-<date-time>
+sudo systemctl disable --now waiting-room
+sudo tailscale serve --https=8444 off
+sudo systemctl enable --now lighthouse-waiting-room      # the old one, as before
 ```
