@@ -1,43 +1,86 @@
 """
 main.py — Lighthouse Waiting Room
 Endpoints:
-  POST /auth    — validate header, issue JWT
-  POST /chat    — validate JWT, route to best AI model
-  GET  /memory  — return MEMORY.md bootstrap (JWT required)
+  POST /auth    — validate header, issue short-lived pass (JWT)
+  POST /chat    — validate pass, route to best AI model
+  GET  /memory  — return MEMORY.md bootstrap (pass required)
   GET  /health  — model endpoint status (no auth)
+
+Refinements (2026-12):
+  - Binds to 127.0.0.1 by default. Reach it over Tailscale with
+    `tailscale serve`, never on the open local network.
+  - Refuses to start when SPRING_TOKEN or JWT_SECRET is missing, short,
+    or still a placeholder value.
+  - Constant-time password comparison.
+  - /chat accepts optional prior conversation turns ("messages").
 """
 
-import os, time, pathlib
-from datetime import datetime, timezone, timedelta
+import hmac
+import os
+import pathlib
+import time
+from datetime import datetime, timedelta, timezone
 
 import jwt
-from fastapi import FastAPI, Request, HTTPException, Depends
-from fastapi.responses import PlainTextResponse
 from dotenv import load_dotenv
-import router as model_router
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import PlainTextResponse
 
 load_dotenv()
 
+import router as model_router  # noqa: E402  (after load_dotenv on purpose)
+
 SPRING_TOKEN = os.getenv("SPRING_TOKEN", "")
-JWT_SECRET   = os.getenv("JWT_SECRET", "change-me")
+JWT_SECRET   = os.getenv("JWT_SECRET", "")
 JWT_TTL_MIN  = int(os.getenv("JWT_TTL_MINUTES", "15"))
+HOST         = os.getenv("WAITING_ROOM_HOST", "127.0.0.1")
+PORT         = int(os.getenv("WAITING_ROOM_PORT", "8443"))
 MEMORY_PATH  = pathlib.Path(__file__).parent / "MEMORY.md"
+
+# Prior turns accepted per /chat call, and the size cap on all text in one call.
+MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "20"))
+MAX_REQUEST_CHARS = int(os.getenv("MAX_REQUEST_CHARS", "32000"))
+
+PLACEHOLDERS = {
+    "", "change-me", "change-me-to-something-strong",
+    "your-secret-token-here",
+}
+MIN_SECRET_LEN = 32
 
 VALID_MODELS = {
     "claude-sonnet-4-6", "claude-haiku-4-5",
     "llama3-local", "groq-llama3", "*",
 }
 
-app = FastAPI(title="Lighthouse Waiting Room", version="0.1.0")
+
+def config_problems(token: str, secret: str) -> list[str]:
+    """Every reason the secrets are unsafe to run with. Empty list = OK."""
+    problems = []
+    for name, value in (("SPRING_TOKEN", token), ("JWT_SECRET", secret)):
+        if value in PLACEHOLDERS:
+            problems.append(f"{name} is missing or still a placeholder")
+        elif len(value) < MIN_SECRET_LEN:
+            problems.append(f"{name} is shorter than {MIN_SECRET_LEN} characters")
+    if token and token == secret:
+        problems.append("SPRING_TOKEN and JWT_SECRET must be different")
+    return problems
+
+
+_problems = config_problems(SPRING_TOKEN, JWT_SECRET)
+if _problems:
+    raise SystemExit(
+        "Waiting Room will not start: " + "; ".join(_problems)
+        + ". Generate values with: openssl rand -hex 32"
+    )
+
+app = FastAPI(title="Lighthouse Waiting Room", version="0.2.0")
 
 
 def _validate_header(request: Request) -> dict:
     token   = request.headers.get("X-Spring-Token", "")
     model   = request.headers.get("X-AI-Model", "")
     node_id = request.headers.get("X-Node-ID", "unknown")
-    if not SPRING_TOKEN:
-        raise HTTPException(500, "SPRING_TOKEN not configured")
-    if token != SPRING_TOKEN:
+    if not hmac.compare_digest(token.encode(), SPRING_TOKEN.encode()):
         raise HTTPException(401, "Invalid token")
     if model not in VALID_MODELS:
         raise HTTPException(403, f"Model '{model}' not authorized")
@@ -66,6 +109,24 @@ def _require_jwt(request: Request) -> dict:
         raise HTTPException(401, "Invalid JWT")
 
 
+def _clean_history(raw) -> list[dict]:
+    """Prior turns: list of {role: user|assistant, content: str}. Keeps the newest."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise HTTPException(400, "messages must be a list")
+    turns = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise HTTPException(400, "each message must be an object")
+        role, content = item.get("role"), item.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            raise HTTPException(400, "each message needs role user|assistant and text content")
+        if content.strip():
+            turns.append({"role": role, "content": content})
+    return turns[-MAX_HISTORY_TURNS:]
+
+
 @app.post("/auth")
 async def authenticate(request: Request):
     """Present X-Spring-Token + X-AI-Model + X-Node-ID. Returns short-lived JWT."""
@@ -82,14 +143,24 @@ async def authenticate(request: Request):
 
 @app.post("/chat")
 async def chat(request: Request, identity: dict = Depends(_require_jwt)):
-    """Send prompt. Routes to best available model. Body: {prompt, system}"""
-    body   = await request.json()
-    prompt = body.get("prompt", "").strip()
+    """Send prompt. Routes to best available model.
+    Body: {prompt, system?, messages?: [{role, content}, ...]}"""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "body must be JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "body must be a JSON object")
+    prompt = str(body.get("prompt", "")).strip()
     if not prompt:
         raise HTTPException(400, "prompt required")
-    system = body.get("system", "You are Patricia, a sovereign AI agent.")
+    system  = str(body.get("system", "You are Patricia, a sovereign AI agent."))
+    history = _clean_history(body.get("messages"))
+    total = len(prompt) + len(system) + sum(len(t["content"]) for t in history)
+    if total > MAX_REQUEST_CHARS:
+        raise HTTPException(413, f"request text over {MAX_REQUEST_CHARS} characters")
     try:
-        result = await model_router.route(prompt, system)
+        result = await model_router.route(prompt, system, history)
     except RuntimeError as e:
         raise HTTPException(503, str(e))
     return {
@@ -120,4 +191,4 @@ async def health():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8443, reload=False)
+    uvicorn.run("main:app", host=HOST, port=PORT, reload=False)

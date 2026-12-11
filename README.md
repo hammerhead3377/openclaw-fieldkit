@@ -15,6 +15,7 @@
 - [EE Symbol Legend](./legend/symbols.md)
 - [Troubleshooting](./troubleshooting.md)
 - [Patches](./patches/INDEX.md)
+- [S9 · Waiting Room](./stations/S9-waiting-room.md) and the [Patricia app](./apps/PatriciaChat/)
 
 *Claws reaching through the mystery. Knowledge revealed within the publishing.*
 
